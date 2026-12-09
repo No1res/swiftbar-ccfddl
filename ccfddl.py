@@ -23,6 +23,7 @@ PLUGIN_PATH = Path(os.environ.get("CCFDDL_PLUGIN_PATH") or __file__).absolute()
 STATE_DIR = Path(os.environ.get("CCFDDL_STATE_DIR") or PLUGIN_PATH.parent / ".ccfddl")
 WATCHLIST = STATE_DIR / "watchlist.txt"
 SNAPSHOT = STATE_DIR / "deadlines.json"
+SNAPSHOT_VERSION = 2
 SYNC_INTERVAL = 6 * 60 * 60
 RETRY_INTERVAL = 15 * 60
 MAX_ARCHIVE_BYTES = 32 * 1024 * 1024
@@ -79,8 +80,20 @@ def mappings(value):
         yield from (row for row in value if isinstance(row, dict))
 
 
-def conference_records(conference, entry):
-    for edition in mappings(conference.get("confs")):
+def latest_submission_pending(editions):
+    latest_year = max((str(edition.get("year") or "") for edition in editions), default="")
+    for edition in editions:
+        if str(edition.get("year") or "") != latest_year:
+            continue
+        zone = conference_timezone(edition.get("timezone"))
+        rounds = list(mappings(edition.get("timeline")))
+        if zone is None or not rounds or any(parse_deadline(round_.get("deadline"), zone) is None for round_ in rounds):
+            return True
+    return False
+
+
+def conference_records(editions, entry):
+    for edition in editions:
         zone_label = edition.get("timezone")
         zone = conference_timezone(zone_label)
         if zone is None:
@@ -125,38 +138,46 @@ def parse_archive(data):
                 if key in catalog:
                     key = f"{key}/{title.strip().casefold()}"
                 ranks = conference.get("rank")
+                editions = list(mappings(conference.get("confs")))
                 entry = {
                     "key": key,
                     "slug": path.stem,
                     "title": title.strip(),
                     "category": str(conference.get("sub") or category_folder).upper(),
                     "rank": str(ranks.get("ccf") or "") if isinstance(ranks, dict) else "",
+                    "submission_pending": latest_submission_pending(editions),
                 }
                 catalog[key] = entry
-                records.extend(conference_records(conference, entry))
+                records.extend(conference_records(editions, entry))
     if not catalog:
         raise ValueError("会议 YAML 中没有可解析的会议")
     return catalog, records
 
 
+def snapshot_is_current(state):
+    return state.get("version") == SNAPSHOT_VERSION and bool(state.get("catalog"))
+
+
 def fetch_snapshot(state):
     headers = {"User-Agent": "CCFDDL-SwiftBar"}
-    if state.get("etag") and state.get("catalog"):
-        headers["If-None-Match"] = state["etag"]
+    etag = state.get("etag") if snapshot_is_current(state) else None
+    if etag:
+        headers["If-None-Match"] = etag
     request = Request(ARCHIVE_URL, headers=headers)
     try:
         with urlopen(request, timeout=10) as response:
             data = response.read(MAX_ARCHIVE_BYTES + 1)
             etag = response.headers.get("ETag")
     except HTTPError as error:
-        if error.code != 304 or not state.get("catalog"):
+        if error.code != 304 or not etag:
             raise
         error.close()
-        return {"catalog": state["catalog"], "records": state["records"], "etag": state["etag"]}
-    if len(data) > MAX_ARCHIVE_BYTES:
-        raise ValueError("会议数据超出下载大小限制")
-    catalog, records = parse_archive(data)
-    return {"catalog": catalog, "records": records, "etag": etag}
+        catalog, records = state["catalog"], state["records"]
+    else:
+        if len(data) > MAX_ARCHIVE_BYTES:
+            raise ValueError("会议数据超出下载大小限制")
+        catalog, records = parse_archive(data)
+    return {"version": SNAPSHOT_VERSION, "catalog": catalog, "records": records, "etag": etag}
 
 
 def read_snapshot():
@@ -181,7 +202,7 @@ def write_state_file(path, content):
 
 
 def sync_due(state):
-    if not state.get("catalog") and not state.get("error"):
+    if not snapshot_is_current(state) and not state.get("error"):
         return True
     interval = RETRY_INTERVAL if state.get("error") else SYNC_INTERVAL
     return not 0 <= time.time() - state.get("checked_at", 0) < interval
@@ -271,6 +292,11 @@ def countdown(seconds):
     return f"{days}d {hours}h" if days else f"{hours}h {minutes % 60}m"
 
 
+def countdown_hours(seconds):
+    days, hours = divmod(int(seconds) // 3600, 24)
+    return f"{days}d {hours}h" if days or hours else "<1h"
+
+
 def render_deadline(record, now, indent=""):
     title = menu_text(f"{record['title']} {record['year'] or ''}")
     local = datetime.fromtimestamp(record["cutoff"], timezone.utc).astimezone()
@@ -286,7 +312,27 @@ def render_deadline(record, now, indent=""):
         print(f"{child}会议官网 | href={url}")
 
 
-def render_watchlist_menu(catalog, watchlist):
+def watchlist_deadline_label(conference, next_deadline, dated_keys, now):
+    if next_deadline:
+        remains = countdown_hours(next_deadline["cutoff"] - now)
+        return f"{next_deadline['kind']} · {remains}"
+    if conference.get("submission_pending") or conference["key"] not in dated_keys:
+        return "截稿待公布"
+    if "submission_pending" not in conference:
+        return "截稿状态待同步"
+    return "已截稿"
+
+
+def render_watchlist_menu(catalog, watchlist, records, upcoming, now):
+    next_deadlines = {}
+    for record in upcoming:
+        next_deadlines.setdefault(record.get("key"), record)
+    dated_keys = {record.get("key") for record in records}
+
+    def deadline_order(conference):
+        deadline = next_deadlines.get(conference["key"])
+        return (deadline["cutoff"] if deadline else float("inf"), conference["title"].casefold())
+
     groups = {}
     for conference in catalog.values():
         rank = str(conference.get("rank") or "").strip().upper()
@@ -313,17 +359,19 @@ def render_watchlist_menu(catalog, watchlist):
             if not entries:
                 continue
             print(f"---- {rank_name}")
-            for conference in sorted(entries, key=lambda conference: conference["title"].casefold()):
-                label = menu_text(conference["title"])
+            for conference in sorted(entries, key=deadline_order):
                 key = conference["key"]
+                deadline_label = watchlist_deadline_label(conference, next_deadlines.get(key), dated_keys, now)
+                label = f"{menu_text(conference['title'])} · {deadline_label}"
                 token = key.encode("utf-8").hex()
                 checked = " checked=true" if key in selected else ""
                 print(f"------ {label} | {PLUGIN_ACTION} param1=--toggle param2={token}{checked}")
 
 
 def render_menu(state, watchlist, now):
+    records = state.get("records", [])
     upcoming = sorted(
-        (record for record in state.get("records", []) if record["cutoff"] > now),
+        (record for record in records if record["cutoff"] > now),
         key=lambda record: (record["cutoff"], record["title"], record["kind"]),
     )
     watched = [record for record in upcoming if matching_entries(record, watchlist)]
@@ -334,7 +382,7 @@ def render_menu(state, watchlist, now):
     else:
         print("CCF DDL | dropdown=false")
     print("---")
-    render_watchlist_menu(state.get("catalog", {}), watchlist)
+    render_watchlist_menu(state.get("catalog", {}), watchlist, records, upcoming, now)
     print("---")
 
     if not state.get("synced_at"):
