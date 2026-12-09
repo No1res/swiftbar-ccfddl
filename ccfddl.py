@@ -255,13 +255,33 @@ def matching_entries(conference, watchlist):
     )
 
 
+def watchlist_deadline_status(conference, *, has_upcoming, has_deadlines):
+    if has_upcoming:
+        return "upcoming"
+    pending = conference.get("submission_pending")
+    if pending is True or not has_deadlines:
+        return "pending"
+    return "closed" if pending is False else "unsynced"
+
+
 def toggle_watchlist(key):
-    catalog = read_snapshot().get("catalog", {})
-    conference = catalog.get(key)
-    if conference is None:
+    if not STATE_DIR.is_dir():
         return
     with (STATE_DIR / "watchlist.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        snapshot = read_snapshot()
+        catalog = snapshot.get("catalog", {})
+        conference = catalog.get(key)
+        if conference is None:
+            return
+        # A menu opened before the cutoff can still contain the old action.
+        now = time.time()
+        deadlines = [record["cutoff"] for record in snapshot["records"] if record.get("key") == key]
+        status = watchlist_deadline_status(
+            conference, has_upcoming=any(cutoff > now for cutoff in deadlines), has_deadlines=bool(deadlines)
+        )
+        if status == "closed":
+            return
         try:
             lines = WATCHLIST.read_text(encoding="utf-8-sig").splitlines()
         except FileNotFoundError:
@@ -312,15 +332,11 @@ def render_deadline(record, now, indent=""):
         print(f"{child}会议官网 | href={url}")
 
 
-def watchlist_deadline_label(conference, next_deadline, dated_keys, now):
-    if next_deadline:
+def watchlist_deadline_label(status, next_deadline, now):
+    if status == "upcoming":
         remains = countdown_hours(next_deadline["cutoff"] - now)
         return f"{next_deadline['kind']} · {remains}"
-    if conference.get("submission_pending") or conference["key"] not in dated_keys:
-        return "截稿待公布"
-    if "submission_pending" not in conference:
-        return "截稿状态待同步"
-    return "已截稿"
+    return {"pending": "截稿待公布", "unsynced": "截稿状态待同步", "closed": "已截稿"}[status]
 
 
 def render_watchlist_menu(catalog, watchlist, records, upcoming, now):
@@ -361,11 +377,21 @@ def render_watchlist_menu(catalog, watchlist, records, upcoming, now):
             print(f"---- {rank_name}")
             for conference in sorted(entries, key=deadline_order):
                 key = conference["key"]
-                deadline_label = watchlist_deadline_label(conference, next_deadlines.get(key), dated_keys, now)
+                next_deadline = next_deadlines.get(key)
+                status = watchlist_deadline_status(
+                    conference, has_upcoming=next_deadline is not None, has_deadlines=key in dated_keys
+                )
+                deadline_label = watchlist_deadline_label(status, next_deadline, now)
                 label = f"{menu_text(conference['title'])} · {deadline_label}"
-                token = key.encode("utf-8").hex()
-                checked = " checked=true" if key in selected else ""
-                print(f"------ {label} | {PLUGIN_ACTION} param1=--toggle param2={token}{checked}")
+                parameters = []
+                # SwiftBar uses native disabled gray for rows without an action or custom color.
+                if status != "closed":
+                    token = key.encode("utf-8").hex()
+                    parameters.append(f"{PLUGIN_ACTION} param1=--toggle param2={token}")
+                if key in selected:
+                    parameters.append("checked=true")
+                suffix = " | " + " ".join(parameters) if parameters else ""
+                print(f"------ {label}{suffix}")
 
 
 def render_menu(state, watchlist, now):
