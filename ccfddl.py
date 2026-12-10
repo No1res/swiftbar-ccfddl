@@ -44,6 +44,8 @@ CATEGORY_NAMES = {
 }
 CCF_RANK_NAMES = {"A": "CCF A", "B": "CCF B", "C": "CCF C", "N": "未评级"}
 PLUGIN_ACTION = f'bash="{PLUGIN_PATH}" terminal=false refresh=true'
+# SwiftBar patches changed titles in place. A color keeps their submenus enabled.
+SUBMENU_COLOR = "color=#1d1d1f,#f5f5f7"
 
 
 def conference_timezone(label):
@@ -321,7 +323,7 @@ def render_deadline(record, now, indent=""):
     title = menu_text(f"{record['title']} {record['year'] or ''}")
     local = datetime.fromtimestamp(record["cutoff"], timezone.utc).astimezone()
     remains = countdown(record["cutoff"] - now)
-    print(f"{indent}{title} · {record['kind']} · {local:%m-%d %H:%M} · {remains}")
+    print(f"{indent}{title} · {record['kind']} · {local:%m-%d %H:%M} · {remains} | {SUBMENU_COLOR}")
     child = indent + "-- "
     print(f"{child}本机时间 · {local:%Y-%m-%d %H:%M:%S %Z}")
     print(f"{child}原始时间 · {menu_text(record['source_time'])}")
@@ -355,7 +357,7 @@ def render_watchlist_menu(catalog, watchlist, records, upcoming, now):
         category_groups = groups.setdefault(conference["category"], {})
         category_groups.setdefault(rank if rank in CCF_RANK_NAMES else "N", []).append(conference)
     selected = {key for key, conference in catalog.items() if matching_entries(conference, watchlist)}
-    print(f"选择关注会议（{len(selected)}）")
+    print(f"选择关注会议（{len(selected)}） | {SUBMENU_COLOR}")
     if not groups:
         print("-- 会议目录待同步")
         return
@@ -369,7 +371,7 @@ def render_watchlist_menu(catalog, watchlist, records, upcoming, now):
             for conference in entries
         )
         suffix = f" · 已关注 {count}" if count else ""
-        print(f"-- {CATEGORY_NAMES.get(category, menu_text(category))}{suffix}")
+        print(f"-- {CATEGORY_NAMES.get(category, menu_text(category))}{suffix} | {SUBMENU_COLOR}")
         for rank, rank_name in CCF_RANK_NAMES.items():
             entries = category_groups.get(rank)
             if not entries:
@@ -420,7 +422,7 @@ def render_menu(state, watchlist, now):
     for record in watched if watchlist else upcoming:
         render_deadline(record, now)
     if watchlist and upcoming:
-        print(f"全部截稿（{len(upcoming)}）")
+        print(f"全部截稿（{len(upcoming)}） | {SUBMENU_COLOR}")
         for record in upcoming:
             render_deadline(record, now, indent="--")
 
